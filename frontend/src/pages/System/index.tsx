@@ -23,11 +23,6 @@ const SystemPage: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [errorText, setErrorText] = useState('');
 
-  useEffect(() => {
-    void loadStatus();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
   const loadStatus = async () => {
     setLoading(true);
     try {
@@ -41,6 +36,10 @@ const SystemPage: React.FC = () => {
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    void loadStatus();
+  }, []);
 
   const formatNumber = (value: number | null | undefined) =>
     value == null ? '—' : value.toLocaleString('en-US');

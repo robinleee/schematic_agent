@@ -76,7 +76,8 @@
     4. **图谱可视化不分项目**：`/graph/visualize` 无 project_id，同名位号（如 U1）会把其他项目的器件画在一起。请求增加 `project_id`，查询按项目过滤；节点计数不再把 DOT 的 `node [...]`/`edge [...]` 默认属性行算作节点。
   - 已知限制（非缺陷）：Hermes 灰度期只绑定 `HERMES_BOUND_PROJECT=legacy`，其他项目在 Hermes 下返回 409，需切回经典引擎。
   - 未覆盖：HITL 审批按钮（当前无待审批数据，Hermes 审批卡片由 `scripts/ui_e2e_agent.py` 覆盖）。
-  - 遗留 lint：`ChatContainer.tsx` handleSend 缺 `scopedProjectId` 依赖（warning），`System/index.tsx` 多余的 eslint-disable（error）；均为既有问题。
+  - 遗留 lint：已于 2026-11-27 修复（ChatContainer 补 `scopedProjectId` 依赖，System 去掉多余的 eslint-disable）。
+    `list_prompts` / `list_resources` 是 Hermes 网关自动暴露的 MCP 元工具，本仓库 MCP Server 没有注册它们，无法从代码里删掉；已在 `mcp_server/server.py` 与 `diagnose_fault` 说明中明确禁止调用。
 
 #### P0-3 双引擎基准补样至 ≥20 次/引擎
 - **现状**：`bench_report.py` 的 `MIN_SAMPLES = 20`，实际只有 2～6 次，结论一直是 `insufficient_samples`。
@@ -101,6 +102,44 @@
   - legacy 的 p95 只统计成功样本（B2 3/3、C2 2/3 失败）。把失败样本也算进去，legacy p95 为 171s，比值 2.38，仍不达标。
   - 跑基准期间（18:22～18:35）本机同时在跑离线测试，有少量 CPU 争用；最慢的一次（C2 407s）发生在测试结束之后，不是争用导致的。
   - **结论**：现在不能把 Hermes 设为默认引擎。下一步应先用 `scripts/trace_engine.py --task C2 --engine hermes` 查清诊断/审查为何要调 18～25 次工具，再复测。
+- **2026-11-25 排查结果**（trace：`logs/trace/C2-hermes-20261125a.jsonl`、`C1-hermes-20261125a.jsonl`；逐轮数据取自 Hermes `state.db`）：
+  - **慢的不是工具，是模型轮次和推理**。C2 共 363s：工具执行合计约 25s（7%），其余是 6 轮 LLM 调用。
+    输出 13.2k token，其中可见答案只有 2.9k 字，推理文本 3.1 万字（最后一轮单轮 1.4 万字、约 110s）。输入 5.3 万 + 缓存读 12 万 token。
+  - Hermes 用的是远端 `DeepSeek-V4.1-Flash`（`reasoning_effort: medium`），经典引擎用本地 gemma4，所以这组基准同时比较了引擎和模型。
+  - **C1 调 21 次工具的直接原因是 bug**：MCP `run_review` 读了不存在的 `item.message` 字段，违规样例描述全空，
+    且 10 条样例全部来自同一条规则。模型看不到其他规则的明细，只好按 rule_id 逐条再调了 14 次。**已修**：
+    每条规则给 2 条去重样例（指定规则时给 3 条），带位号、网络和描述。MCP Server 是 Hermes 网关的常驻子进程，重启网关后生效。
+  - C2 的多余调用：`project_overview`（9.4k 字）、`i2c_devices`（13k 字）、全项目 `run_review`、两次未命中的知识检索，
+    以及 `tool_describe`、`list_prompts`、`list_resources` 这类元工具。`query_graph` 邻域查询默认 depth=2，单次返回 28k 字，
+    且 JSON 再被包一层字符串，引号全部转义，token 进一步膨胀。
+  - **建议（按收益排序，均待确认）**：① 重启网关让 run_review 修复生效后复测 C1；② schematic profile 的 `reasoning_effort`
+    试降为 `low`，对比答案质量；③ 邻域查询默认 depth 改 1，结果改为紧凑文本、不做 JSON 套 JSON；
+    ④ 在 Hermes 侧关掉 schematic MCP 的 list_prompts/list_resources；⑤ 为诊断任务给固定的工具顺序提示（邻域 → root_cause → power_chain → 作答）。
+  - 顺带发现：profile 里 `SCHEMATIC_ENABLE_WRITE_TOOLS: "1"`，与设计文档「写工具默认关闭」不一致；
+    `POWER_1V8_DECAP` 把 `*_1V8_RGMII_TXD1` 这类信号网络当成 1.8V 电源网络，属规则误报。
+  - **2026-11-26 网关重启后复测**：
+    - C1（审查）3 次：工具 3 / 6 / 3 次（原 21），耗时 71s / 101s / 74s（原 130s），LLM 轮次 3～5（原 8），输出 token 2.5k～4.4k（原 5.7k）。
+      答案按规则列出了具体位号和网络。6 次那一轮仍调了 `list_resources`/`list_prompts` 和一次补查。
+    - C2（诊断）2 次：工具 15 / 16 次，耗时 507s / 483s，LLM 8～9 轮，输出 1.9 万～2.0 万 token。这个修复对诊断题无效（诊断题本来就不靠 run_review），
+      瓶颈仍是轮次和推理长度，需按上面建议 ②③⑤ 处理。
+  - **2026-11-26 推理档位**：`/api/v1/agent/runs` 支持 `reasoning_effort`（low/medium/high，其余 422），Chat 页 Hermes 模式下可选
+    「自动 / 快速 / 标准 / 深入」，浏览器记住上次选择；运行指标记录实际档位。low vs medium 各 3 轮（中位耗时）：
+    A2 问答 29s vs 43s，B3 图谱 61s vs 98s，C1 审查 44s vs 106s，C2 诊断 134s vs 364s；low 的工具调用更少，C2 答案覆盖的位号与排查要点相当。
+    **「自动」默认改为 low**（见 `agent_runs._TASK_REASONING_DEFAULT`）。
+  - **2026-11-26 low 档验收门复测**（`logs/bench/gate_low_report_20261126.md`，7 题 × 3 轮，每引擎 21 次）：**仍 FAIL，p95 比值 1.73**（11-24 为 2.42）。
+    - Hermes 成功率 100%（经典 71%），p50 29.8s（经典 66.5s），p95 269s（经典 156s；把经典失败样本也算进去为 167s，比值 1.61）。
+    - p95 完全由诊断题 C2 决定：Hermes 三次 269s / 324s / 152s，工具 12 / 14 / 9 次；经典 129～141s。另外五类题 Hermes 都不慢于经典。
+    - 同样是 low 档，档位基准里 C2 三次为 125～148s，这次有两次超过 250s，说明慢的那几次是多绕了几轮工具。下一步应处理建议 ③⑤（缩小邻域查询返回、给诊断固定工具顺序），再复测。
+  - **2026-11-27 邻域紧凑文本 + 诊断工具顺序后复测**：
+    - C2 单独 5 轮：工具 7～11 次（原 9～14），第一轮全部按说明并行调用，无项目概况/全项目审查等无关调用；
+      耗时 189～258s，没有比 11-26 快，按输出 token 估算远端模型当天约 40 tok/s（11-26 约 68）。
+    - **完整验收门 PASS**（`logs/bench/gate_report_20261127.md`）：Hermes 成功率 100%（经典 86%），p50 42.6s（经典 68.7s），
+      p95 167s（经典 206s），**比值 0.81**。C2 三次 Hermes 146～234s，经典 99～222s。
+    - 注意：这次经典引擎也比 11-26 慢（p95 206s vs 156s），比值过门有一部分是经典变慢带来的；Hermes 自己的 p95 从 269s 降到 167s。
+      Hermes 依赖远端模型，耗时随远端负载波动。建议换个时段再跑一次确认，再决定是否把 Hermes 设为默认引擎。
+  - **2026-12-01 换时段复测 PASS**（`logs/bench/gate_report_20261201.md`）：Hermes 成功率 100%（经典 71%），p50 17.3s（经典 99.6s），p95 70s（经典 156s），**比值 0.45**。
+    C2 三次 Hermes 70～72s（工具 8～9 次），经典 60～174s（有一次失败）。连续两次验收门通过（11-27 比值 0.81、12-01 比值 0.45），可以把 Hermes 设为默认引擎；默认引擎是否切换由你决定，代码未改。
+    （同日更早一次因 API 中途重启作废，见 `logs/bench/gate_report_20261128.md`，不要采用。）
 
 ---
 

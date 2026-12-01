@@ -44,6 +44,7 @@ INSTRUCTIONS = """schematic_agent 硬件原理图专家能力。
    反馈分压网络（上/下臂阻值、分压比、反推 Vref 与是否自洽）、输出网络负载、
    可疑度排序。多数问题一次调用即可作答，不需要先跑 project_overview，
    也不需要再用 query_graph 手工拼拓扑。
+   不要调用 list_prompts / list_resources：本服务没有自定义提示词和资源，返回永远是空。
 3. 结构类问题用 query_graph，连通性用 trace_signal。
    一次要多个对象就用 refdes_list / net_name_list；查一个器件周围的电路用
    query_type="neighborhood"（一次拿到它的网络 + 网络上的器件），不要逐网络遍历。
