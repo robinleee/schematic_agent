@@ -87,8 +87,12 @@ server.bolt.listen_address=127.0.0.1:17687
 server.http.listen_address=127.0.0.1:17474
 server.https.enabled=false
 CONF
+  # 源配置里已有 server.https.enabled，上面再写一次会让启动校验失败
+  as_app sed -i '/^# ---- restore drill overrides ----$/,${ /^server.https.enabled=/d; }' "$drill/conf/neo4j.conf"
+  # 等生产 Neo4j 起来再 load：同一台机器上 neo4j-admin 会拒绝在实例运行时加载
+  wait_port 7687 120
   as_app env NEO4J_HOME="$drill" "$drill/bin/neo4j-admin" database load neo4j \
-    --from-path="$dir" --overwrite-destination=true
+    --from-path="$dir" --overwrite-destination=true --verbose
   as_app env NEO4J_HOME="$drill" "$drill/bin/neo4j" start
   wait_port 17687 120
   sleep 5
