@@ -160,6 +160,7 @@
 #### P1-2 Neo4j 备份 + 恢复演练
 - **现状**：`scripts/recovery.py` 只有计划生成，从未真实执行过恢复。
 - **动作**：在隔离实例（不同端口/不同 data 目录）执行一次 dump → restore → 校验节点/关系数
+- **2026-12-01**：`sudo bash scripts/ops_maintenance.sh backup` 已产出 dump（`/data/backups/neo4j/20261201-165242/neo4j.dump`，109MB），但脚本当时有两个缺陷，恢复校验没完成：① 隔离配置重复写了 `server.https.enabled`，启动校验失败；② dump 后立刻 load，生产 Neo4j 已重新起来，neo4j-admin 拒绝在实例运行时加载。已手工在隔离实例（127.0.0.1:17687）完成恢复并校验：Component 25376 / Pin 99140 / Net 16318 / Project 4 / 节点 148463 / 关系 211896，与源库一致。脚本已修复（去重配置项、等生产库起来后再 load）。
 - **验收**：恢复后 Component/Net/Pin 计数与源库一致，写一份 runbook（`docs/ops/`）
 - **预估**：0.5～1 天
 
