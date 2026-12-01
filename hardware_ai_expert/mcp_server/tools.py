@@ -316,6 +316,7 @@ def diagnose_fault(
          query_graph(neighborhood, refdes_list=[...], depth=1)，不要逐个器件查。
       3. 作答。
       不要为单器件诊断调用 project_overview、run_review（全项目审查）或 i2c_devices；
+      也不要调用 list_prompts / list_resources（本服务没有自定义提示词和资源，返回永远是空）。
       search_knowledge 只在需要 datasheet 参数时调一次，查不到就按网表推断并说明。
 
     - root_cause: 故障根因反向溯源（refdes + symptom）。**自包含**：一次返回上游

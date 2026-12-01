@@ -430,7 +430,7 @@ const ChatContainer: React.FC = () => {
     }
 
     await runLegacy(message, taskType);
-  }, [addMessage, setLoading, engine, runHermes, finish, runLegacy, disconnect]);
+  }, [addMessage, setLoading, engine, runHermes, finish, runLegacy, disconnect, scopedProjectId, setEngine, setHealth, setStreaming]);
 
   const hermesAvailable = health ? health.enabled : false;
 
