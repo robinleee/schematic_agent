@@ -57,6 +57,7 @@ React + FastAPI 是主线：在仓库根目录执行 `cd frontend && npm run bui
 近期实测报告（不在 `docs/` 下，按文件名检索）：
 
 - `hardware_ai_expert/tools/benchmark_reports/data_quality_review_2026-11-24.md` — 数据指标复核（AMR 真实覆盖 85.6%）。
+- `logs/bench/gate_report_20261201.md` — 换时段验收门再次通过（p95 比值 0.45）。
 - `logs/bench/gate_report_20261127.md` — 验收门首次通过（p95 比值 0.81）。
 - `logs/bench/gate_low_report_20261126.md` — low 档验收门（比值 1.73，未过门）。
 - `../deploy/systemd/README.md` — systemd 四单元（含 ChromaDB）安装说明。
