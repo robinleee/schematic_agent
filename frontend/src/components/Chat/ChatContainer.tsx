@@ -44,7 +44,9 @@ const ChatContainer: React.FC = () => {
   // the backend's aggregate view is project_id=None, not a project literally named "default".
   const scopedProjectId = currentProject === 'default' ? undefined : currentProject;
   const [streaming, setStreaming] = useState(false);
-  const [engine, setEngine] = useState<Engine>('legacy');
+  // 默认 Hermes：验收门连续两次通过（11-27 比值 0.81、12-01 比值 0.45）。
+  // 网关不可用时 handleSend 会自动切回经典引擎。
+  const [engine, setEngine] = useState<Engine>('hermes');
   // 推理强度：auto = 交给后端按任务类型取默认；按浏览器记住上次选择
   const [reasoningEffort, setReasoningEffort] = useState<EffortChoice>(loadEffort);
   // 输入框草稿提升到容器层：点击示例问题可直接回填
@@ -445,7 +447,7 @@ const ChatContainer: React.FC = () => {
         </div>
 
         <div className="hx-chat-controls">
-          <Tooltip title="Hermes 为灰度引擎：支持 MCP 工具审批与流式事件；经典引擎为现有 ReAct 链路">
+          <Tooltip title="Hermes 为默认引擎：支持 MCP 工具审批与流式事件；经典引擎为现有 ReAct 链路。Hermes 不可用时会自动切回经典引擎。">
             <Segmented
               value={engine}
               onChange={(value) => {
