@@ -14,6 +14,10 @@ os.environ["HERMES_METRICS_FILE"] = os.path.join(
 # The API defaults to production mode (API_TOKEN required). Developer machines get
 # "offline" from the untracked hardware_ai_expert/.env; a clean checkout or CI does not.
 os.environ.setdefault("API_SECURITY_MODE", "offline")
+# run → profile 路由表同样不能落到仓库里
+os.environ["HERMES_RUN_ROUTES_DB"] = os.path.join(
+    tempfile.mkdtemp(prefix="test_run_routes_"), "routes.sqlite")
+os.environ.pop("HERMES_PROJECT_ROUTES_FILE", None)
 
 
 @pytest.fixture(autouse=True)

@@ -20,6 +20,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from hardware_ai_expert.api.main import app  # noqa: E402
 from hardware_ai_expert.api.routers import agent_runs  # noqa: E402
+from hardware_ai_expert.api.services import hermes_routes  # noqa: E402
 
 BASE = "/api/v1/agent"
 UPSTREAM = "http://hermes.test/p/schematic/v1"
@@ -53,6 +54,7 @@ def upstream(monkeypatch, tmp_path):
     monkeypatch.setattr(agent_runs, "METRICS_FILE", str(tmp_path / "logs" / "agent_runs.jsonl"))
     monkeypatch.setattr(agent_runs, "_SESSIONS", {})
     monkeypatch.setattr(agent_runs, "_RUNS", {})
+    monkeypatch.setenv("HERMES_RUN_ROUTES_DB", str(tmp_path / "routes.sqlite"))
 
     fake = Upstream()
 
@@ -90,7 +92,7 @@ def test_health_upstream_ok(client, upstream):
     body = client.get(BASE + "/health").json()
     assert body == {
         "enabled": True, "upstream": True, "detail": "",
-        "bound_project": "legacy", "base_url": UPSTREAM,
+        "bound_project": "legacy", "projects": ["legacy"], "base_url": UPSTREAM,
     }
     req = upstream.requests[0]
     assert str(req.url) == UPSTREAM + "/models"
@@ -694,3 +696,110 @@ def test_percentile_helper():
     assert agent_runs._percentile([], 0.95) == 0.0
     assert agent_runs._percentile([3.0, 1.0, 2.0], 0.5) == 2.0
     assert agent_runs._percentile([1.234], 0.95) == 1.23
+
+
+# ------------------------------------------------------------------ multi-project routing
+@pytest.fixture
+def routed(client, upstream, monkeypatch, tmp_path):
+    mapping = tmp_path / "routes.json"
+    # legacy 复用现有 schematic profile；HW7.0 用独立 profile
+    mapping.write_text(json.dumps({"legacy": "schematic", "HW7.0": "schematic-hw7"}), encoding="utf-8")
+    monkeypatch.setenv("HERMES_PROJECT_ROUTES_FILE", str(mapping))
+    return upstream
+
+
+def test_routed_run_goes_to_its_project_profile_and_is_remembered(client, routed):
+    calls = []
+
+    def handler(req):
+        calls.append(str(req.url))
+        return httpx.Response(200, json={"run_id": RUN_ID})
+
+    routed.handler = handler
+    resp = client.post(BASE + "/runs", json={"input": "hi", "project_id": "HW7.0"})
+    assert resp.status_code == 200
+    hw7 = UPSTREAM.replace("/p/schematic", "/p/schematic-hw7")
+    assert calls == [hw7 + "/runs"]
+    meta = agent_runs._run_meta(RUN_ID)
+    assert meta["project_id"] == "HW7.0"
+    assert meta["base_url"] == hw7
+
+
+def test_routed_followups_use_the_run_profile_not_the_default(client, routed):
+    seen = []
+    # UPSTREAM 已含 /v1
+    # 请求 URL 按 "/v1/" 切开比较，所以这里也不带 /v1
+    profile_base = UPSTREAM.replace("/p/schematic", "/p/schematic-hw7").replace("/v1", "")
+
+    def handler(req):
+        seen.append(str(req.url))
+        if req.method == "POST" and str(req.url).endswith("/runs"):
+            return httpx.Response(200, json={"run_id": RUN_ID})
+        if str(req.url).endswith("/events"):
+            return _stream_response(_sse(("run.completed", {})))
+        return httpx.Response(200, json={"ok": True})
+
+    routed.handler = handler
+    client.post(BASE + "/runs", json={"input": "hi", "project_id": "HW7.0"})
+    client.get(f"{BASE}/runs/{RUN_ID}/events")
+    client.post(f"{BASE}/runs/{RUN_ID}/approval", json={"choice": "deny"})
+    client.post(f"{BASE}/runs/{RUN_ID}/stop")
+    client.get(f"{BASE}/runs/{RUN_ID}")
+
+    # 创建、事件流、审批、停止、查询：五个请求都必须落到 HW7.0 自己的 profile
+    assert [url.split("/v1/")[0] for url in seen] == [profile_base] * 5
+    assert {url.split("/v1/")[1] for url in seen} == {
+        "runs", f"runs/{RUN_ID}/events", f"runs/{RUN_ID}/approval",
+        f"runs/{RUN_ID}/stop", f"runs/{RUN_ID}"}
+
+
+def test_routed_rejects_unmapped_and_aggregate_projects(client, routed):
+    upstream = routed
+    upstream.handler = lambda req: httpx.Response(200, json={})
+    resp = client.post(BASE + "/runs", json={"input": "hi", "project_id": "beet7_acceptance"})
+    assert resp.status_code == 409 and "未配置 Hermes 路由" in resp.json()["detail"]
+    resp = client.post(BASE + "/runs", json={"input": "hi", "project_id": "default"})
+    assert resp.status_code == 409
+    resp = client.post(BASE + "/runs", json={"input": "hi"})
+    assert resp.status_code == 409
+    assert upstream.requests == []  # 绝不退回到别的项目去查
+
+
+def test_routed_health_lists_supported_projects(client, routed):
+    routed.handler = lambda req: httpx.Response(200, json={"data": []})
+    body = client.get(BASE + "/health").json()
+    assert body["projects"] == ["HW7.0", "legacy"]
+
+
+def test_profile_name_is_never_taken_from_the_client(client, routed):
+    routed.handler = lambda req: httpx.Response(200, json={"run_id": RUN_ID})
+    resp = client.post(BASE + "/runs", json={"input": "hi", "project_id": "legacy",
+                                             "profile": "schematic-hw7"})
+    # 默认地址本身就是 /p/schematic/v1：legacy 可以直接复用现有 profile
+    assert str(routed.requests[0].url) == UPSTREAM + "/runs"
+
+
+@pytest.mark.parametrize("mapping", [
+    {"legacy": "schematic-x", "HW7.0": "schematic-x"},   # 共用 profile
+    {"default": "schematic-x"},                          # 保留项目
+    {"legacy": "../etc"},                                # 非法 profile
+    {},                                                   # 空
+])
+def test_invalid_route_config_fails_closed(client, upstream, monkeypatch, tmp_path, mapping):
+    path = tmp_path / "routes.json"
+    path.write_text(json.dumps(mapping), encoding="utf-8")
+    monkeypatch.setenv("HERMES_PROJECT_ROUTES_FILE", str(path))
+    upstream.handler = lambda req: pytest.fail("must not reach upstream")
+    resp = client.post(BASE + "/runs", json={"input": "hi", "project_id": "legacy"})
+    assert resp.status_code == 503 and "路由配置无效" in resp.json()["detail"]
+
+
+def test_profile_url_rewrites_only_the_profile_segment():
+    R = hermes_routes.profile_url
+    assert R("http://h:1/p/schematic/v1", "schematic-hw7") == "http://h:1/p/schematic-hw7/v1"
+    assert R("http://h:1/v1/", "a-b_1") == "http://h:1/p/a-b_1/v1"
+    for bad in ("http://h:1/api", "http://h:1/v1?x=1", "http://h:1/v1#f"):
+        with pytest.raises(hermes_routes.RouteConfigError):
+            R(bad, "p")
+    with pytest.raises(hermes_routes.RouteConfigError):
+        R("http://h:1/v1", "p/q")

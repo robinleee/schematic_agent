@@ -23,6 +23,8 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from ..services import hermes_routes
+
 router = APIRouter(prefix="/agent", tags=["agent"])
 
 RUN_ID_RE = re.compile(r"^run_[0-9a-f]{8,64}$")
@@ -54,18 +56,37 @@ _MAX_RUNS = 2000
 
 
 def _remember_run(run_id: str, project_id: Optional[str], conversation: str,
-                  reasoning_effort: Optional[str] = None) -> None:
+                  reasoning_effort: Optional[str] = None, base_url: Optional[str] = None) -> None:
+    """记下 run 的项目、推理档位和所属 profile 地址（落盘，API 重启后刷新恢复仍能路由回去）。"""
+    meta = {"project_id": project_id, "conversation": conversation,
+            "reasoning_effort": reasoning_effort, "created": time.time()}
     with _RUNS_LOCK:
         if len(_RUNS) >= _MAX_RUNS:
             for key in list(_RUNS.keys())[: _MAX_RUNS // 4]:
                 _RUNS.pop(key, None)
-        _RUNS[run_id] = {"project_id": project_id, "conversation": conversation,
-                         "reasoning_effort": reasoning_effort, "created": time.time()}
+        _RUNS[run_id] = meta
+    try:
+        hermes_routes.remember_run(run_id, project_id, conversation,
+                                   base_url or _base_url(), reasoning_effort)
+    except Exception:
+        # 落盘失败不能影响主链路；内存里还有一份，只是重启后恢复不了
+        pass
 
 
 def _run_meta(run_id: str) -> Dict[str, Any]:
     with _RUNS_LOCK:
-        return dict(_RUNS.get(run_id) or {})
+        meta = dict(_RUNS.get(run_id) or {})
+    try:
+        stored = hermes_routes.lookup_run(run_id)
+    except Exception:
+        stored = {}
+    meta.update({k: v for k, v in stored.items() if v is not None or k == "base_url"})
+    return meta
+
+
+def _run_base_url(run_id: str) -> str:
+    """run 所属 profile 的地址；查不到（未配置路由的旧部署）时用默认地址。"""
+    return _run_meta(run_id).get("base_url") or _base_url()
 
 
 def _record_metrics(record: Dict[str, Any]) -> None:
@@ -197,7 +218,7 @@ class RunTrace:
         try:
             async with httpx.AsyncClient(timeout=30.0) as client:
                 await client.post(
-                    f"{_base_url()}/runs/{self.run_id}/approval",
+                    f"{_run_base_url(self.run_id)}/runs/{self.run_id}/approval",
                     json={"choice": "deny", "request_id": request_id},
                     headers=_headers(),
                 )
@@ -298,18 +319,49 @@ def _headers() -> Dict[str, str]:
 
 
 def _bound_project() -> Optional[str]:
-    """灰度期一个部署只服务一个项目；请求里的 project_id 必须与之一致。"""
+    """单 profile 部署时唯一支持的项目；配置了项目路由后以路由表为准。"""
     value = os.getenv("HERMES_BOUND_PROJECT", "legacy").strip()
     return value or None
 
 
-def _check_project(project_id: Optional[str]) -> None:
-    bound = _bound_project()
-    if bound and project_id and project_id != bound:
+def _routing() -> Optional[Dict[str, str]]:
+    try:
+        return hermes_routes.routes()
+    except hermes_routes.RouteConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+def _supported_projects() -> list:
+    routing = _routing()
+    if routing is None:
+        bound = _bound_project()
+        return [bound] if bound else []
+    return sorted(routing)
+
+
+def _check_project(project_id: Optional[str]) -> Optional[str]:
+    """校验项目是否可用 Hermes，返回它对应的 profile（单 profile 部署返回 None）。"""
+    routing = _routing()
+    if routing is None:
+        bound = _bound_project()
+        if bound and project_id and project_id != bound:
+            raise HTTPException(
+                status_code=409,
+                detail=f"项目 {project_id} 不在本会话的绑定范围内（当前绑定 {bound}）",
+            )
+        return None
+    if not project_id or project_id.strip().lower() in ("default", "all", "*"):
         raise HTTPException(
             status_code=409,
-            detail=f"项目 {project_id} 不在本会话的绑定范围内（当前绑定 {bound}）",
+            detail="Hermes 需要选择具体项目；「default」是全库视图，不支持对话",
         )
+    profile = routing.get(project_id.strip())
+    if not profile:
+        raise HTTPException(
+            status_code=409,
+            detail=f"项目 {project_id} 未配置 Hermes 路由（已配置：{', '.join(sorted(routing))}）",
+        )
+    return profile
 
 
 def _validate_run_id(run_id: str) -> str:
@@ -374,6 +426,7 @@ async def agent_health() -> Dict[str, Any]:
         "upstream": upstream,
         "detail": detail,
         "bound_project": _bound_project(),
+        "projects": _supported_projects(),
         "base_url": _base_url(),
     }
 
@@ -382,7 +435,13 @@ async def agent_health() -> Dict[str, Any]:
 async def create_run(payload: RunCreateRequest) -> Any:
     if not _engine_enabled():
         raise HTTPException(status_code=503, detail="Hermes 引擎灰度未开启（HERMES_ENGINE_ENABLED=0）")
-    _check_project(payload.project_id)
+    profile = _check_project(payload.project_id)
+    base = _base_url()
+    if profile:
+        try:
+            base = hermes_routes.profile_url(base, profile)
+        except hermes_routes.RouteConfigError as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
     conversation = payload.session_id or uuid.uuid4().hex
     _bind_session(conversation, payload.project_id)
 
@@ -398,7 +457,7 @@ async def create_run(payload: RunCreateRequest) -> Any:
 
     try:
         async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(f"{_base_url()}/runs", json=body, headers=_headers())
+            resp = await client.post(f"{base}/runs", json=body, headers=_headers())
     except httpx.HTTPError as exc:
         raise _upstream_error(exc)
 
@@ -406,7 +465,7 @@ async def create_run(payload: RunCreateRequest) -> Any:
         return JSONResponse(status_code=resp.status_code, content=_safe_json(resp))
     data = _safe_json(resp)
     if isinstance(data, dict) and data.get("run_id"):
-        _remember_run(str(data["run_id"]), payload.project_id, conversation, effort)
+        _remember_run(str(data["run_id"]), payload.project_id, conversation, effort, base)
     return data
 
 
@@ -414,7 +473,7 @@ async def create_run(payload: RunCreateRequest) -> Any:
 async def stream_events(run_id: str, last_seq: Optional[int] = None) -> StreamingResponse:
     run_id = _validate_run_id(run_id)
     headers = _headers()
-    url = f"{_base_url()}/runs/{run_id}/events"
+    url = f"{_run_base_url(run_id)}/runs/{run_id}/events"
     if last_seq and last_seq > 0:
         # 刷新页面后续流：让上游只补发断点之后的事件，避免 delta 重复
         url = f"{url}?last_seq={int(last_seq)}"
@@ -477,7 +536,7 @@ async def submit_approval(run_id: str, payload: ApprovalRequest) -> Any:
     try:
         async with httpx.AsyncClient(timeout=60.0) as client:
             resp = await client.post(
-                f"{_base_url()}/runs/{run_id}/approval", json=body, headers=_headers()
+                f"{_run_base_url(run_id)}/runs/{run_id}/approval", json=body, headers=_headers()
             )
     except httpx.HTTPError as exc:
         raise _upstream_error(exc)
@@ -493,7 +552,7 @@ async def stop_run(run_id: str) -> Any:
     run_id = _validate_run_id(run_id)
     try:
         async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(f"{_base_url()}/runs/{run_id}/stop", headers=_headers())
+            resp = await client.post(f"{_run_base_url(run_id)}/runs/{run_id}/stop", headers=_headers())
     except httpx.HTTPError as exc:
         raise _upstream_error(exc)
 
@@ -507,7 +566,7 @@ async def get_run(run_id: str) -> Any:
     run_id = _validate_run_id(run_id)
     try:
         async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.get(f"{_base_url()}/runs/{run_id}", headers=_headers())
+            resp = await client.get(f"{_run_base_url(run_id)}/runs/{run_id}", headers=_headers())
     except httpx.HTTPError as exc:
         raise _upstream_error(exc)
 
