@@ -64,6 +64,8 @@ export interface AgentHealth {
   upstream: boolean;
   detail?: string;
   bound_project?: string | null;
+  /** 可用 Hermes 的项目；缺省或空数组表示沿用 bound_project 的单项目部署 */
+  projects?: string[];
   base_url?: string;
 }
 

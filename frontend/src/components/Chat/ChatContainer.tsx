@@ -386,6 +386,16 @@ const ChatContainer: React.FC = () => {
     }
   }, [addMessage, setLoading, streaming, send, updateLastAssistantMessage, finish, scopedProjectId]);
 
+  // 服务端用「项目 → profile」把请求路由到绑定该项目的 MCP 实例；没配置的项目不能用 Hermes
+  const projectSupported = !health?.projects?.length || health.projects.includes(currentProject);
+  const hermesAvailable = !!health?.enabled && projectSupported;
+  const hermesLabel = !health?.enabled
+    ? 'Hermes 未开启'
+    : projectSupported ? 'Hermes' : 'Hermes 不支持此项目';
+
+  // 当前项目不支持 Hermes 时实际用经典引擎，而不是发出去才报 409
+  const effectiveEngine: Engine = engine === 'hermes' && !hermesAvailable ? 'legacy' : engine;
+
   const handleSend = useCallback(async (message: string, taskType?: string) => {
     addMessage({
       id: `user-${Date.now()}`,
@@ -396,7 +406,7 @@ const ChatContainer: React.FC = () => {
     });
     setLoading(true);
 
-    if (engine === 'hermes') {
+    if (effectiveEngine === 'hermes') {
       busy.current = true;
       try {
         await runHermes(message, taskType);
@@ -432,9 +442,10 @@ const ChatContainer: React.FC = () => {
     }
 
     await runLegacy(message, taskType);
-  }, [addMessage, setLoading, engine, runHermes, finish, runLegacy, disconnect, scopedProjectId, setEngine, setHealth, setStreaming]);
+  }, [addMessage, setLoading, effectiveEngine, runHermes, finish, runLegacy, disconnect, scopedProjectId, setEngine, setHealth, setStreaming]);
 
-  const hermesAvailable = health ? health.enabled : false;
+  const upstreamUp = hermesAvailable && !!health?.upstream;
+  // 当前项目不支持 Hermes 时实际用经典引擎，而不是发出去才报 409
 
   return (
     <div className="page">
@@ -447,9 +458,12 @@ const ChatContainer: React.FC = () => {
         </div>
 
         <div className="hx-chat-controls">
-          <Tooltip title="Hermes 为默认引擎：支持 MCP 工具审批与流式事件；经典引擎为现有 ReAct 链路。Hermes 不可用时会自动切回经典引擎。">
+          <Tooltip title={projectSupported
+            ? 'Hermes 为默认引擎：支持 MCP 工具审批与流式事件；经典引擎为现有 ReAct 链路。Hermes 不可用时会自动切回经典引擎。'
+            : 'Hermes 按项目路由到各自的工具实例，当前项目还没有配置，暂时只能用经典引擎。'}>
+
             <Segmented
-              value={engine}
+              value={effectiveEngine}
               onChange={(value) => {
                 const next = value as Engine;
                 setEngine(next);
@@ -463,20 +477,20 @@ const ChatContainer: React.FC = () => {
                 { value: 'legacy', label: '经典' },
                 {
                   value: 'hermes',
-                  label: hermesAvailable ? 'Hermes' : 'Hermes 未开启',
+                  label: hermesLabel,
                   disabled: !hermesAvailable,
                 },
               ]}
             />
           </Tooltip>
 
-          {engine === 'hermes' && health && (
-            <Tag color={health.upstream ? 'green' : 'red'} style={{ marginInlineEnd: 0 }}>
-              {health.upstream ? '网关正常' : `网关不可用${health.detail ? `：${health.detail}` : ''}`}
+          {effectiveEngine === 'hermes' && health && (
+            <Tag color={upstreamUp ? 'green' : 'red'} style={{ marginInlineEnd: 0 }}>
+              {upstreamUp ? '网关正常' : `网关不可用${health.detail ? `：${health.detail}` : ''}`}
             </Tag>
           )}
 
-          {engine === 'hermes' && (
+          {effectiveEngine === 'hermes' && (
             <Tooltip title="推理越深回答越慢。自动：按任务类型选择；对下一条消息生效">
               <span className="hx-chat-stream">
                 <span className="hx-field-inline-label">推理</span>
@@ -505,7 +519,7 @@ const ChatContainer: React.FC = () => {
             </Tooltip>
           )}
 
-          {engine === 'hermes' && isLoading && (
+          {effectiveEngine === 'hermes' && isLoading && (
             <Tooltip title="中断当前 Hermes 运行（服务端会回收工具子进程）">
               <Button danger size="small" icon={<StopOutlined />} onClick={stopHermes}>
                 停止
@@ -513,7 +527,7 @@ const ChatContainer: React.FC = () => {
             </Tooltip>
           )}
 
-          {engine === 'legacy' && (
+          {effectiveEngine === 'legacy' && (
             <span className="hx-chat-stream">
               <span className="hx-field-inline-label">流式</span>
               {streaming && (
