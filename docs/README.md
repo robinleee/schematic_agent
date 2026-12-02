@@ -52,6 +52,7 @@ React + FastAPI 是主线：在仓库根目录执行 `cd frontend && npm run bui
 - `ENVIRONMENT_FIX.md` — 环境修复说明。
 - `ENV_RECOVERY_RUNBOOK.md` — 当前机器服务恢复与健康检查。
 - `NEO4J_READONLY.md` — Community 版只读方案：会话 READ_ACCESS，不靠账号 RBAC。
+- `HERMES_MULTI_PROJECT.md` — Hermes 多项目路由：每项目独立 profile 与 MCP 实例，部署与验证步骤。
 - `ducc-remote-setup-guide.md` — DUCC 远程配置指南。
 
 近期实测报告（不在 `docs/` 下，按文件名检索）：
